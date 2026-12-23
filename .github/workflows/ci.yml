@@ -16,6 +16,9 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: ${{ matrix.python-version }}
+      # Lets the PDF extraction tests run instead of being skipped.
+      - name: Install poppler
+        run: sudo apt-get update && sudo apt-get install -y poppler-utils
       # setup-uv already created and activated .venv; do not run `uv venv` again.
       - name: Install
         run: uv pip install -e ".[dev]"

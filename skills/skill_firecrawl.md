@@ -225,6 +225,14 @@ python -m firecrawl_skill extract https://example.com --links --only-main-conten
 python -m firecrawl_skill extract https://example.com --links --no-only-main-content
 ```
 
+### PDFs
+
+`search` and `extract` pay Firecrawl for page 1 of each PDF only, then download the file and extract the full text locally. `raw_content` / `markdown` still holds the whole document, normally for 1–2 credits instead of 1 per page. This needs `pdftotext` (`brew install poppler`); without it, stderr says so and every page is billed.
+
+- Check `pdf.complete` on PDF results. When it is `false`, the text starts with `[firecrawl-skill: this PDF is incomplete ...]`, holds only the first page, and `pdf.reason` says why. Do not treat it as the full document.
+- Local text has no table structure. When you need tables, or the file is a scan, run `extract --pdf firecrawl <url>`. That costs 1 credit per page, so check `pdf.total_pages` first.
+- `extract --query` uses full Firecrawl parsing on PDFs by default, at 1 credit per page plus highlights.
+
 ### Single-page capture (scrape)
 
 Use `scrape` when you need the page itself in one structural form, not reader-friendly markdown. Exactly one of `--raw-html`, `--html`, or `--screenshot` is required, and `--output` is always required.
@@ -290,7 +298,8 @@ Check `data.remaining_credits` before a batch you expect to be expensive: at ~8 
 - `--stdout` is rejected on `search`, `extract`, and `scrape` (exit 2, before any request, no credits spent). `usage` still accepts it and prints the complete usage payload
 - `scrape` requires exactly one of `--raw-html`/`--html`/`--screenshot` and a `--output` path. `--max-bytes` defaults to 5 MiB (HTML) or 20 MiB (screenshot); it never writes the corpus
 - `credits_used` in `data` records the actual Firecrawl credits consumed (from the API response)
-- `data.cost_breakdown` explains that number per document (HTML 1, x.com/twitter 30, PDF 1/page, unreturned 0); best-effort, non-blocking, with a `warning` on mismatch
+- Every credit-consuming call is also appended to a fixed local log, `~/.local/state/firecrawl-skill/usage.jsonl` (`FIRECRAWL_CLI_USAGE_LOG` changes the path; `off` disables it), regardless of where the payload goes. Use it to answer what spent the credits
+- `data.cost_breakdown` explains that number per document (HTML 1, x.com/twitter 30, PDF 1 per page Firecrawl parsed, unreturned 0); best-effort, non-blocking, with a `warning` on mismatch
 - `usage` is the exception to the estimates above: it costs 0 credits and prints no `Estimated Firecrawl credits:` line
 
 ## Parameter reference
@@ -313,6 +322,7 @@ Check `data.remaining_credits` before a batch you expect to be expensive: at ~8 
 | `--exclude-domain` | Exclude a domain; repeat for multiple (mutually exclusive with `--include-domain`) | — |
 | `--stdout` | Rejected for `search`. Exits 2 before any request. The full payload is always written to a file | — |
 | `--raw-content` | `off` / `markdown` / `text` (`text` maps to `markdown`) | `markdown` |
+| `--pdf` | `local`: pay for page 1, then download and extract the full text locally. `firecrawl`: Firecrawl parses every page at 1 credit per page | `local` when `pdftotext` is installed |
 | `--country` | Geo-target boost, for example `US` or `Germany` | — |
 | `--timeout` | Request timeout in seconds | `60` |
 | `--images` | Enable image results (limit applies per source) | `False` |
@@ -326,6 +336,7 @@ Check `data.remaining_credits` before a batch you expect to be expensive: at ~8 
 | `urls...` | One or more URLs, up to 20 (scraped sequentially) | required |
 | `--format` | `markdown` / `text` (`text` maps to `markdown`) | `markdown` |
 | `--query` | Request query-relevant highlights per page | — |
+| `--pdf` | `local`: pay for page 1, then download and extract the full text locally. `firecrawl`: Firecrawl parses every page at 1 credit per page (default with `--query`) | `local` when `pdftotext` is installed |
 | `--links` | Add a `links` array to every successful per-URL result (present only when set) | `False` |
 | `--only-main-content` | Explicitly send `onlyMainContent: true`; matches the upstream default, so results are unchanged; does not filter `links` | unset (upstream `true`) |
 | `--no-only-main-content` | Send `onlyMainContent: false` to request the full page; mutually exclusive with `--only-main-content` | `False` |

@@ -129,6 +129,24 @@ An agent workflow that needs N independent searches otherwise pays N CLI round-t
 
 No actions, no LLM formats (`json`/`summary`/`question`), no `/extract`, no Interact, and no `/v2/batch/scrape`. `search`, `extract`, and `usage` behavior is unchanged except the two additive `extract` flags.
 
+### D10 — PDFs are completed locally
+
+A PDF bills 1 credit per parsed page, and `search` parses every PDF it returns before the caller has seen the URL. A single long filing can therefore outweigh dozens of ordinary searches.
+
+- Local mode sends `parsers: [{"type": "pdf", "maxPages": 1}, "image"]`. The response is billed 1 credit and carries `numPages` (parsed) and `totalPages` (real). `image` must be listed because parsers left out of a list are disabled.
+- When `numPages < totalPages`, the CLI downloads the file and runs `pdftotext`. In a sample of 60 previously billed PDFs, 49 completed this way; of the other 11, 5 were refused with HTTP 403, 5 failed for other download reasons, and 1 was a scan.
+- Fallback for a failed download: `/scrape` with `parsers: []`, which returns the file as base64 in `markdown`. This is 1 credit up to 10 MB and 1 credit per page above it. The response metadata gives the size only after the fact, so the fallback is skipped when `totalPages` is unknown or over 100, or when the failed download already revealed a size over 10 MB.
+- Rejected: `parsers: []` directly in `search`. It costs the same for small files but bills large ones per page, which are the case this exists for.
+- Rejected: a Python PDF library. It would break D1, and running `pdftotext` as a subprocess keeps untrusted files out of the CLI process and makes the timeout enforceable.
+- `pdftotext` runs without `-layout`, which would interleave the columns of two-column papers. The price is that tables lose their structure.
+- A text layer with fewer than 25 characters per page is treated as a scan, and one with more than 10% unreadable characters as broken. Both keep the preview.
+- The 25-second budget covers all PDFs of one call, because callers often wrap the CLI in a 60-second timeout.
+- `extract --query` keeps full parsing by default, since highlights are computed upstream.
+
+### D11 — one usage log, independent of payload location
+
+Payloads follow `--output` and `FIRECRAWL_CLI_OUTPUT_DIR`, so a session that redirects them disappears from the default corpus. The log has its own location (`FIRECRAWL_CLI_USAGE_LOG`, default under `XDG_STATE_HOME`) and is on by default. `start` rows exist because a killed call writes no payload yet may still be billed. Each row is a single `O_APPEND` write, so parallel processes can share the file.
+
 ## API mapping — `scrape`
 
 Upstream: `POST /v2/scrape`, one request per invocation.
@@ -252,7 +270,7 @@ Rules (verified against 212 recorded `search` calls and 164 `extract` calls from
 - A document that was **not returned** (no `raw_content` for search / no `markdown` for extract, e.g. an `x.com/.../all` list page) bills **0**.
 - A returned **plain HTML** document bills **1** (`metadata.creditsUsed` when present, else 1).
 - An **x.com / twitter.com** document bills **30** (`creditsUsed: 30`; 1 base + 29 Grok).
-- A **PDF** document bills **1 × `metadata.numPages`** (the page count is copied into `pages`).
+- A **PDF** document bills **1 × `metadata.numPages`**, the pages Firecrawl parsed (copied into `pages`). In local mode that is 1. If the unparsed-file fallback ran (D10), its charge is added to the document's `credits`, shown as `fallback_credits`, and included in `credits_used`.
 - `--query` on extract adds 4/page (`highlights`); the upstream per-page `creditsUsed` already folds this in, so it is read directly, not re-derived.
 
 Host matching for the X/Twitter rule normalizes case and FQDN trailing dots and requires an exact-or-subdomain match, so `evilx.com`, `x.com.evil.com`, `notx.com`, and `x.com.cn` do **not** qualify. JSON booleans are rejected from billing arithmetic (a `true` credit field is not read as 1).
