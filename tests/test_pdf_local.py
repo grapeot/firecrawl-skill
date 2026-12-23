@@ -3,6 +3,8 @@ import base64
 import contextlib
 import http.server
 import json
+import socket
+import sys
 import threading
 import time
 
@@ -76,10 +78,31 @@ def search_response(*results, credits=None):
 
 
 def fail_fetch(message="download failed with HTTP 403", size=None):
-    def fetch(url, deadline):
+    def fetch(url, dest, timeout):
         raise pdf_local.PdfError(message, size)
 
     return fetch
+
+
+def document(text="full text", pages=40, sparse=0):
+    return pdf_local.PdfText(text, pages, sparse)
+
+
+def stub_local(monkeypatch, result):
+    """Downloads succeed; extraction returns `result`, or raises it."""
+
+    def extract(path, tool, timeout):
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    monkeypatch.setattr(pdf_local, "fetch_pdf", lambda url, dest, timeout: 1000)
+    monkeypatch.setattr(pdf_local, "pdf_to_text", extract)
+
+
+def raw_scrape(body=b"%PDF-1.4 body", credits=1):
+    encoded = base64.b64encode(body).decode()
+    return {"success": True, "data": {"markdown": encoded, "metadata": {"creditsUsed": credits}}}
 
 
 # ---------------------------------------------------------------------------
@@ -132,8 +155,7 @@ def run_search(monkeypatch, response, argv=("search", "q")):
 
 
 def test_search_replaces_preview_with_full_local_text(monkeypatch, local_mode):
-    monkeypatch.setattr(pdf_local, "fetch_pdf", lambda url, deadline: b"%PDF")
-    monkeypatch.setattr(pdf_local, "pdf_to_text", lambda data, tool, timeout: ("full text", 40))
+    stub_local(monkeypatch, document())
     data = run_search(monkeypatch, search_response(html_result(), pdf_result()))
     page, pdf = data["results"]
     assert page["raw_content"] == "hello" and "pdf" not in page
@@ -159,12 +181,11 @@ def test_blocked_download_uses_unparsed_file_and_counts_its_credit(monkeypatch, 
         calls.append((path, body))
         if path == "/search":
             return 200, search_response(pdf_result())
-        encoded = base64.b64encode(b"%PDF-1.4 body").decode()
-        return 200, {"success": True, "data": {"markdown": encoded, "metadata": {"creditsUsed": 1}}}
+        return 200, raw_scrape()
 
     monkeypatch.setattr(cli, "_post_json", post)
     monkeypatch.setattr(pdf_local, "fetch_pdf", fail_fetch())
-    monkeypatch.setattr(pdf_local, "pdf_to_text", lambda data, tool, timeout: ("full text", 40))
+    monkeypatch.setattr(pdf_local, "pdf_to_text", lambda path, tool, timeout: document())
     _, payload, _ = cli.run_search(parse(["search", "q"]), "key")
     data = payload["data"]
     assert calls[1][0] == "/scrape" and calls[1][1]["parsers"] == []
@@ -199,22 +220,132 @@ def test_no_paid_fallback_when_it_could_bill_per_page(monkeypatch, local_mode, c
 
 
 def test_scan_keeps_preview_without_paying_again(monkeypatch, local_mode):
-    def no_text(data, tool, timeout):
-        raise pdf_local.PdfError("no text layer (probably a scan)")
-
-    monkeypatch.setattr(pdf_local, "fetch_pdf", lambda url, deadline: b"%PDF")
-    monkeypatch.setattr(pdf_local, "pdf_to_text", no_text)
+    stub_local(monkeypatch, pdf_local.PdfError("no text layer (probably a scan)"))
     item = run_search(monkeypatch, search_response(pdf_result()))["results"][0]
     assert item["pdf"]["text_source"] == "preview" and "scan" in item["pdf"]["reason"]
 
 
 def test_unexpected_local_error_never_fails_the_search(monkeypatch, local_mode):
-    def explode(url, deadline):
+    def explode(url, dest, timeout):
         raise RuntimeError("boom")
 
     monkeypatch.setattr(pdf_local, "fetch_pdf", explode)
     item = run_search(monkeypatch, search_response(pdf_result()))["results"][0]
     assert item["pdf"]["complete"] is False and "RuntimeError" in item["pdf"]["reason"]
+
+
+def test_wrong_document_is_never_presented_as_the_full_text(monkeypatch, local_mode):
+    """A site may answer with a short PDF, such as a login notice."""
+    stub_local(monkeypatch, document("Access denied. Please sign in.", pages=1))
+    item = run_search(monkeypatch, search_response(pdf_result(total=400)))["results"][0]
+    assert "Access denied" not in item["raw_content"] and item["raw_content"].endswith("page one")
+    assert item["pdf"]["complete"] is False and "1 page(s) instead of 400" in item["pdf"]["reason"]
+
+
+def test_wrong_document_tries_the_fallback(monkeypatch, local_mode):
+    texts = [document("Access denied.", pages=1), document("full text", pages=40)]
+    monkeypatch.setattr(cli, "_post_json", lambda path, *a: (200, raw_scrape() if path == "/scrape" else search_response(pdf_result())))
+    monkeypatch.setattr(pdf_local, "fetch_pdf", lambda url, dest, timeout: 1000)
+    monkeypatch.setattr(pdf_local, "pdf_to_text", lambda path, tool, timeout: texts.pop(0))
+    _, payload, _ = cli.run_search(parse(["search", "q"]), "key")
+    item = payload["data"]["results"][0]
+    assert item["raw_content"] == "full text" and item["pdf"]["text_source"] == "firecrawl_raw"
+
+
+@pytest.mark.parametrize(
+    "found,included",
+    [(document(pages=39), 39), (document(pages=40, sparse=30), 10)],
+    ids=["slightly shorter edition", "mostly scanned"],
+)
+def test_partial_text_is_kept_but_flagged(monkeypatch, local_mode, capsys, found, included):
+    stub_local(monkeypatch, found)
+    item = run_search(monkeypatch, search_response(pdf_result()))["results"][0]
+    assert item["raw_content"].startswith("[firecrawl-skill: this PDF is incomplete.")
+    assert item["raw_content"].endswith("full text")
+    assert item["pdf"]["complete"] is False
+    assert (item["pdf"]["included_pages"], item["pdf"]["total_pages"]) == (included, 40)
+    assert "PDF incomplete" in capsys.readouterr().err
+
+
+def test_truncated_result_is_completed_whatever_its_content_type(monkeypatch, local_mode):
+    stub_local(monkeypatch, document())
+    result = pdf_result()
+    result["metadata"]["contentType"] = "application/octet-stream"
+    assert run_search(monkeypatch, search_response(result))["results"][0]["raw_content"] == "full text"
+
+
+@pytest.mark.parametrize(
+    "reply,credits,reason",
+    [
+        ((200, raw_scrape(b"<html>")), 1, "did not return a PDF"),
+        ((None, None), 0, "may have been billed"),
+        ((500, None), 0, "fallback failed"),
+    ],
+)
+def test_failed_fallback_is_explained_and_its_charge_counted(monkeypatch, local_mode, reply, credits, reason):
+    scrape = {"success": True, "data": {k: v for k, v in pdf_result().items() if k in ("markdown", "metadata")}}
+    replies = [(200, scrape), reply]
+    monkeypatch.setattr(cli, "_post_json", lambda *a: replies.pop(0))
+    monkeypatch.setattr(pdf_local, "fetch_pdf", fail_fetch())
+    _, payload, _ = cli.run_extract(parse(["extract", PDF_URL]), "key")
+    item = payload["data"]["results"][0]
+    assert payload["data"]["credits_used"] == 1 + credits
+    assert payload["data"]["cost_breakdown"]["reconciles"] is True
+    assert reason in item["pdf"]["reason"] and "403" in item["pdf"]["reason"]
+
+
+def test_unknown_upstream_total_stays_unknown(monkeypatch, local_mode):
+    response = search_response(pdf_result())
+    del response["creditsUsed"]
+    monkeypatch.setattr(cli, "_post_json", lambda path, *a: (200, raw_scrape() if path == "/scrape" else response))
+    monkeypatch.setattr(pdf_local, "fetch_pdf", fail_fetch())
+    monkeypatch.setattr(pdf_local, "pdf_to_text", lambda *a: document())
+    _, payload, _ = cli.run_search(parse(["search", "q"]), "key")
+    assert payload["data"]["credits_used"] is None
+
+
+# ---------------------------------------------------------------------------
+# Time budget and saving paid results early
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("elapsed,budget", [(0, 25), (35, 15), (49, 8), (500, 8)])
+def test_pdf_budget_shrinks_as_the_command_runs(monkeypatch, elapsed, budget):
+    monkeypatch.setattr(cli.time, "monotonic", lambda: 1000.0)
+    assert cli._pdf_deadline(1000.0 - elapsed) == pytest.approx(1000 + budget)
+
+
+@pytest.mark.parametrize("command", ["search", "extract"])
+def test_paid_response_is_on_disk_before_pdf_work(monkeypatch, local_mode, tmp_path, command):
+    output = tmp_path / "out.json"
+    seen = []
+
+    def killed(url, dest, timeout):
+        seen.append(json.loads(output.read_text(encoding="utf-8"))["data"])
+        raise pdf_local.PdfError("stop")
+
+    scrape = {"success": True, "data": {k: v for k, v in pdf_result(total=400).items() if k in ("markdown", "metadata")}}
+    reply = search_response(pdf_result(total=400)) if command == "search" else scrape
+    monkeypatch.setenv("FIRECRAWL_API_KEY", "key")
+    monkeypatch.setattr(cli, "_post_json", lambda *a: (200, reply))
+    monkeypatch.setattr(pdf_local, "fetch_pdf", killed)
+    assert cli.main([command, PDF_URL, "--output", str(output)]) == 0
+    assert seen[0]["results"][0]["pdf"]["complete"] is False and seen[0]["credits_used"]
+    assert "incomplete" in output.read_text(encoding="utf-8")
+    assert [path.name for path in tmp_path.iterdir()] == ["out.json"]
+
+
+def test_batch_writes_each_query_as_it_finishes(monkeypatch, tmp_path):
+    monkeypatch.setenv("FIRECRAWL_CLI_OUTPUT_DIR", str(tmp_path))
+    files_seen = []
+
+    def post(*args):
+        files_seen.append(len(list(tmp_path.glob("*.json"))))
+        return 200, search_response(html_result())
+
+    monkeypatch.setattr(cli, "_post_json", post)
+    cli.run_search(parse(["search", "--serial", "--query", "a", "--query", "b", "--query", "c"]), "key")
+    assert files_seen == [0, 1, 2]
 
 
 def test_firecrawl_mode_leaves_results_untouched(monkeypatch, local_mode):
@@ -226,8 +357,7 @@ def test_firecrawl_mode_leaves_results_untouched(monkeypatch, local_mode):
 def test_extract_completes_pdf(monkeypatch, local_mode):
     scrape = {"success": True, "data": {k: v for k, v in pdf_result().items() if k in ("markdown", "metadata")}}
     monkeypatch.setattr(cli, "_post_json", lambda *a: (200, scrape))
-    monkeypatch.setattr(pdf_local, "fetch_pdf", lambda url, deadline: b"%PDF")
-    monkeypatch.setattr(pdf_local, "pdf_to_text", lambda data, tool, timeout: ("full text", 40))
+    stub_local(monkeypatch, document())
     _, payload, _ = cli.run_extract(parse(["extract", PDF_URL]), "key")
     assert payload["data"]["results"][0]["markdown"] == "full text"
     assert payload["data"]["credits_used"] == 1
@@ -271,23 +401,20 @@ def reply(body=b"", status=200, headers=None):
     return handler
 
 
-def soon(seconds=5.0):
-    return time.monotonic() + seconds
-
-
 @pytest.fixture
 def allow_loopback(monkeypatch):
     monkeypatch.setattr(pdf_local, "_is_public_address", lambda raw: True)
 
 
-def test_fetch_follows_redirects_and_encodes_non_ascii_paths(allow_loopback):
+def test_download_follows_redirects_and_encodes_non_ascii_paths(allow_loopback, tmp_path):
     body = make_pdf([LINE])
     routes = {
         "/%E6%8A%A5%E5%91%8A.pdf": reply(status=302, headers={"Location": "/real.pdf", "Content-Length": "0"}),
         "/real.pdf": reply(body),
     }
     with serve(routes) as base:
-        assert pdf_local.fetch_pdf(f"{base}/报告.pdf", soon()) == body
+        assert pdf_local._download(f"{base}/报告.pdf", tmp_path / "f") == len(body)
+    assert (tmp_path / "f").read_bytes() == body
 
 
 @pytest.mark.parametrize(
@@ -301,38 +428,39 @@ def test_fetch_follows_redirects_and_encodes_non_ascii_paths(allow_loopback):
         (reply(status=302, headers={"Location": "file:///etc/hosts"}), "HTTP 302|download failed"),
     ],
 )
-def test_fetch_failures_are_reported(allow_loopback, handler, message):
+def test_download_failures_are_reported(allow_loopback, tmp_path, handler, message):
     with serve({"/f.pdf": handler}) as base:
         with pytest.raises(pdf_local.PdfError, match=message):
-            pdf_local.fetch_pdf(f"{base}/f.pdf", soon())
+            pdf_local._download(f"{base}/f.pdf", tmp_path / "f")
 
 
-def test_fetch_stops_at_the_deadline_on_a_slow_stream(allow_loopback):
-    def drip(request):
-        request.send_response(200)
+def test_undeclared_size_is_capped_while_streaming(allow_loopback, tmp_path, monkeypatch):
+    monkeypatch.setattr(pdf_local, "MAX_PDF_BYTES", 100_000)
+    with serve({"/f.pdf": reply(b"%PDF" + b"x" * 1_000_000, headers={"X-No-Length": "1"})}) as base:
+        with pytest.raises(pdf_local.PdfError, match="too large") as excinfo:
+            pdf_local._download(f"{base}/f.pdf", tmp_path / "f")
+    assert excinfo.value.size > 100_000
+    assert (tmp_path / "f").stat().st_size < 300_000
+
+
+def test_redirect_body_is_not_read(allow_loopback, tmp_path):
+    sent = []
+
+    def flood(request):
+        request.send_response(302)
+        request.send_header("Location", "/real.pdf")
         request.end_headers()
-        for _ in range(100):
-            request.wfile.write(b"%PDF" * 300)
-            request.wfile.flush()
-            time.sleep(0.05)
+        for _ in range(400):
+            request.wfile.write(b"x" * 100_000)
+            sent.append(100_000)
 
-    started = time.monotonic()
-    with serve({"/f.pdf": drip}) as base:
-        with pytest.raises(pdf_local.PdfError, match="time budget"):
-            pdf_local.fetch_pdf(f"{base}/f.pdf", soon(0.5))
-    assert time.monotonic() - started < 3
+    with serve({"/f.pdf": flood, "/real.pdf": reply(make_pdf([LINE]))}) as base:
+        pdf_local._download(f"{base}/f.pdf", tmp_path / "f")
+        time.sleep(0.2)
+    assert sum(sent) < 20_000_000
 
 
-def test_fetch_refuses_loopback_and_never_connects():
-    hits = []
-    with serve({"/f.pdf": lambda request: hits.append(1)}) as base:
-        for url in (f"{base}/f.pdf", f"{base}/f.pdf".replace("127.0.0.1", "localhost")):
-            with pytest.raises(pdf_local.PdfError, match="non-public"):
-                pdf_local.fetch_pdf(url, soon())
-    assert hits == []
-
-
-def test_redirect_to_a_private_address_is_refused(monkeypatch):
+def test_redirect_to_a_private_address_is_refused(monkeypatch, tmp_path):
     checked = []
 
     def first_hop_only(raw):
@@ -347,8 +475,47 @@ def test_redirect_to_a_private_address_is_refused(monkeypatch):
     }
     with serve(routes) as base:
         with pytest.raises(pdf_local.PdfError, match="non-public"):
-            pdf_local.fetch_pdf(f"{base}/f.pdf", soon())
+            pdf_local._download(f"{base}/f.pdf", tmp_path / "f")
     assert hits == []
+
+
+@pytest.mark.parametrize("scheme", ["http", "https"])
+@pytest.mark.parametrize("host", ["127.0.0.1", "localhost"])
+def test_child_process_never_connects_to_loopback(tmp_path, scheme, host):
+    """End to end through the real child, for both connection classes."""
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        listener.settimeout(0.3)
+        with pytest.raises(pdf_local.PdfError, match="non-public"):
+            pdf_local.fetch_pdf(f"{scheme}://{host}:{listener.getsockname()[1]}/f.pdf", tmp_path / "f", 10)
+        with pytest.raises(socket.timeout):
+            listener.accept()
+
+
+def test_hanging_download_is_killed_at_the_deadline(tmp_path, monkeypatch):
+    """Whatever the child is stuck on (DNS, slow headers), the parent returns on time."""
+    stuck = tmp_path / "stuck.py"
+    stuck.write_text("import time; time.sleep(30)")
+    monkeypatch.setattr(pdf_local, "__file__", str(stuck))
+    started = time.monotonic()
+    with pytest.raises(pdf_local.PdfError, match="time budget"):
+        pdf_local.fetch_pdf(PDF_URL, tmp_path / "f", 0.5)
+    assert time.monotonic() - started < 5
+
+
+def test_crashed_child_is_a_plain_failure(tmp_path, monkeypatch):
+    broken = tmp_path / "broken.py"
+    broken.write_text("raise SystemExit(3)")
+    monkeypatch.setattr(pdf_local, "__file__", str(broken))
+    with pytest.raises(pdf_local.PdfError, match="download failed"):
+        pdf_local.fetch_pdf(PDF_URL, tmp_path / "f", 10)
+
+
+def test_connect_tries_ipv4_when_ipv6_is_unsupported(allow_loopback, monkeypatch):
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        target = listener.getsockname()
+        infos = [(12345, socket.SOCK_STREAM, 0, "", ("::1", 1, 0, 0)), (socket.AF_INET, socket.SOCK_STREAM, 0, "", target)]
+        monkeypatch.setattr(pdf_local.socket, "getaddrinfo", lambda *a, **k: infos)
+        pdf_local._connect_public(("example.com", 80)).close()
 
 
 @pytest.mark.parametrize(
@@ -356,7 +523,9 @@ def test_redirect_to_a_private_address_is_refused(monkeypatch):
     [
         ("93.184.216.34", True), ("2606:4700::1111", True), ("127.0.0.1", False), ("10.0.0.5", False),
         ("192.168.1.1", False), ("169.254.169.254", False), ("::1", False), ("fe80::1%en0", False),
-        ("::ffff:127.0.0.1", False), ("0.0.0.0", False), ("not-an-ip", False),
+        ("::ffff:127.0.0.1", False), ("0.0.0.0", False), ("not-an-ip", False), ("::127.0.0.1", False),
+        ("64:ff9b::a9fe:a9fe", False), ("64:ff9b::5db8:d822", True), ("fec0::1", False), ("224.0.0.1", False),
+        ("ff02::1", False), ("198.18.0.1", False),
     ],
 )
 def test_public_address_check(address, public):
@@ -364,9 +533,9 @@ def test_public_address_check(address, public):
 
 
 @pytest.mark.parametrize("url", ["file:///etc/passwd", "ftp://example.com/a.pdf", "javascript:1", ""])
-def test_fetch_rejects_other_schemes(url):
+def test_download_rejects_other_schemes(url, tmp_path):
     with pytest.raises(pdf_local.PdfError, match="http"):
-        pdf_local.fetch_pdf(url, soon())
+        pdf_local._download(url, tmp_path / "f")
 
 
 # ---------------------------------------------------------------------------
@@ -374,19 +543,69 @@ def test_fetch_rejects_other_schemes(url):
 # ---------------------------------------------------------------------------
 
 
-@needs_pdftotext
-def test_real_extraction_returns_all_pages():
-    text, pages = pdf_local.pdf_to_text(make_pdf([f"{LINE} Page {n}" for n in (1, 2, 3)]), REAL_PDFTOTEXT, 10)
-    assert pages == 3
-    assert "Page 1" in text and "Page 3" in text and "\f" not in text
+@pytest.fixture
+def pdf_file(tmp_path):
+    def write(content):
+        path = tmp_path / "input.pdf"
+        path.write_bytes(content if isinstance(content, bytes) else make_pdf(content))
+        return path
+
+    return write
+
+
+@pytest.fixture
+def fake_tool(tmp_path):
+    """An executable standing in for pdftotext, with the given Python body."""
+
+    def write(body):
+        path = tmp_path / "tool"
+        path.write_text(f"#!{sys.executable}\nimport sys, time\n{body}\n")
+        path.chmod(0o755)
+        return str(path)
+
+    return write
 
 
 @needs_pdftotext
-def test_real_extraction_rejects_scans_and_damaged_files():
+def test_real_extraction_returns_all_pages(pdf_file):
+    result = pdf_local.pdf_to_text(pdf_file([f"{LINE} Page {n}" for n in (1, 2, 3)]), REAL_PDFTOTEXT, 10)
+    assert (result.pages, result.sparse_pages) == (3, 0)
+    assert "Page 1" in result.text and "Page 3" in result.text and "\f" not in result.text
+
+
+@needs_pdftotext
+def test_real_extraction_rejects_scans_and_damaged_files(pdf_file):
     with pytest.raises(pdf_local.PdfError, match="scan"):
-        pdf_local.pdf_to_text(make_pdf(["", ""]), REAL_PDFTOTEXT, 10)
+        pdf_local.pdf_to_text(pdf_file(["", ""]), REAL_PDFTOTEXT, 10)
     with pytest.raises(pdf_local.PdfError, match="could not read"):
-        pdf_local.pdf_to_text(b"%PDF-1.4 garbage", REAL_PDFTOTEXT, 10)
+        pdf_local.pdf_to_text(pdf_file(b"%PDF-1.4 garbage"), REAL_PDFTOTEXT, 10)
+
+
+@needs_pdftotext
+@pytest.mark.parametrize("blank,flagged", [(2, False), (6, True)])
+def test_dense_pages_do_not_hide_scanned_ones(pdf_file, blank, flagged):
+    result = pdf_local.pdf_to_text(pdf_file([LINE * 4] * 8 + [""] * blank), REAL_PDFTOTEXT, 10)
+    assert result.sparse_pages == blank and result.has_scanned_sections is flagged
+
+
+def test_text_output_is_capped(fake_tool, pdf_file, monkeypatch):
+    monkeypatch.setattr(pdf_local, "MAX_TEXT_BYTES", 1_000_000)
+    endless = fake_tool("while True: sys.stdout.write('x' * 100000)")
+    with pytest.raises(pdf_local.PdfError, match="too large"):
+        pdf_local.pdf_to_text(pdf_file([LINE]), endless, 20)
+
+
+def test_hanging_parser_is_killed(fake_tool, pdf_file):
+    started = time.monotonic()
+    with pytest.raises(pdf_local.PdfError, match="timed out"):
+        pdf_local.pdf_to_text(pdf_file([LINE]), fake_tool("time.sleep(30)"), 0.5)
+    assert time.monotonic() - started < 5
+
+
+def test_broken_font_map_is_rejected(fake_tool, pdf_file):
+    tool = fake_tool("sys.stdout.buffer.write(('\\ue000' * 200 + '\\f').encode())")
+    with pytest.raises(pdf_local.PdfError, match="unreadable"):
+        pdf_local.pdf_to_text(pdf_file([LINE]), tool, 10)
 
 
 def test_unreadable_text_layer_is_detected():
@@ -418,7 +637,7 @@ def test_search_is_logged_wherever_the_payload_goes(monkeypatch, log_file, tmp_p
     finished = [row for row in logged if row["event"] == "finish"]
     assert len(logged) == 4 and {row["targets"][0] for row in finished} == {"甲", "b"}
     assert all(row["credits_used"] == 3 and row["exit_code"] == 0 for row in finished)
-    assert all(row["output"].endswith("elsewhere") for row in finished)
+    assert all("elsewhere" in row["output"] and row["output"].endswith(".json") for row in finished)
     assert "secret-key" not in log_file.read_text(encoding="utf-8")
     assert log_file.stat().st_mode & 0o077 == 0
 
@@ -448,6 +667,13 @@ def test_extract_and_scrape_are_logged(monkeypatch, log_file, tmp_path, scrape_o
     extract, scrape = [row for row in rows(log_file) if row["event"] == "finish"]
     assert extract["targets"] == ["https://a.com", "https://b.com"] and extract["exit_code"] == 0
     assert scrape["command"] == "scrape" and scrape["credits_used"] == 1
+
+
+def test_failed_extract_is_logged_with_its_exit_code(monkeypatch, log_file, capsys):
+    monkeypatch.setattr(cli, "_post_json", lambda *a: (402, {"error": "no credits"}))
+    cli.run_extract(parse(["extract", "https://a.com"]), "key")
+    assert rows(log_file)[-1]["exit_code"] == 11
+    assert "pdftotext not found" in capsys.readouterr().err
 
 
 def test_log_location_and_opt_out(monkeypatch, tmp_path):

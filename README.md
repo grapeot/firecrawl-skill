@@ -198,17 +198,19 @@ Firecrawl charges 1 credit per parsed PDF page, so one 800-page filing in a sear
 1. Firecrawl parses page 1 only (1 credit) and reports the page count.
 2. The CLI downloads the original file and extracts the full text locally. `raw_content` / `markdown` then holds the whole document, as before.
 3. If the site refuses the download, the CLI asks Firecrawl for the unparsed file (1 credit up to 10 MB). Larger files bill per page and the size is not known in advance, so this step is limited to PDFs of at most 100 pages, which also caps its worst-case cost.
-4. If that fails too, or the file is a scan, the result keeps page 1. The text then starts with a `[firecrawl-skill: this PDF is incomplete ...]` notice and stderr carries a warning.
+4. If that fails too, or the file is a scan, the result keeps page 1.
 
-Every PDF result has a `pdf` object: `{text_source, included_pages, total_pages, complete, reason}`, where `text_source` is `local`, `firecrawl_raw`, `preview`, or `firecrawl` (a one-page PDF that was already complete), plus `fallback_credits` when step 3 cost anything.
+The page count is checked against Firecrawl's, so a login notice served as a PDF is not mistaken for the document. Whenever text is missing (only page 1, scanned sections, or a shorter edition), the text starts with a `[firecrawl-skill: this PDF is incomplete ...]` notice, `pdf.complete` is `false`, and stderr carries a warning.
+
+In local mode every PDF result has a `pdf` object: `{text_source, included_pages, total_pages, complete, reason}`, where `text_source` is `local`, `firecrawl_raw`, `preview`, or `firecrawl` (a one-page PDF that was already complete), plus `fallback_credits` when step 3 cost anything.
 
 Local extraction is plain text: table layout and headings are lost. Use `--pdf firecrawl` to have Firecrawl parse every page to markdown at 1 credit per page, for example for tables or scans. `extract --query` defaults to `firecrawl`, because highlights are computed from the parsed text.
 
-All downloads and parsing for one call share a 25-second budget. The downloader accepts http(s) only, connects only to public addresses (redirects included), ignores environment proxies, and stops at 80 MB.
+The PDFs of one query, or of one `extract` call, get up to 25 seconds, and less when the command has already been running for a while (at least 8 seconds, aiming to finish within 50 seconds overall). The paid response is saved to its output file before this work starts, and each batch query is saved as it finishes, so a killed process keeps what was already returned. The downloader accepts http(s) only, connects only to public addresses (redirects included), ignores environment proxies, and stops at 80 MB.
 
 ### Usage log
 
-Payload files can be redirected per call, so they are not a reliable record of spending. Every `search` query, `extract` call, and `scrape` call also appends to one fixed JSONL file, wherever its payload goes: a `start` row before the request and a `finish` row after it, joined by `call_id`. Rows carry the UTC time, command, queries or URLs, output location, and working directory; `finish` adds exit code, `credits_used`, duration, error, and PDF counts. A `start` without a `finish` is a call that was killed; it may still have been billed. The file stays on your machine, is readable only by you, and never contains the API key or `--header` values.
+Payload files can be redirected per call, so they are not a reliable record of spending. Every `search` query, `extract` call, and `scrape` call also appends to one fixed JSONL file, wherever its payload goes: a `start` row before the request and a `finish` row after it, joined by `call_id`. Rows carry the UTC time, command, queries or URLs, output location, and working directory; `finish` adds exit code, `credits_used`, duration, error, and PDF counts. A `start` without a `finish` is a call that was killed; it may still have been billed. The file stays on your machine, is created readable only by you, and never contains the API key or `--header` values.
 
 ```bash
 # credits per UTC day
@@ -260,7 +262,7 @@ The mapping is identical for `usage`: a documented `404 Could not find credit us
 |---|---|
 | `search` | 2 per 10 results, + 1 per scraped page when `--raw-content` is on |
 | `extract` | 1 per page, + 4 per page with `--query` (highlights) |
-| PDFs in `search` / `extract` | 1–2 per file in the default local mode; 1 per PDF page with `--pdf firecrawl` or without `pdftotext` |
+| PDFs in `search` / `extract` | normally 1–2 per file in the default local mode (at most 101, if a blocked file of up to 100 pages turns out to exceed 10 MB); 1 per PDF page with `--pdf firecrawl` or without `pdftotext` |
 | `scrape` | the upstream per-page scrape charge; `summary.credits_used` reports the actual figure |
 | `usage` | 0 (read-only billing endpoint) |
 

@@ -134,13 +134,15 @@ No actions, no LLM formats (`json`/`summary`/`question`), no `/extract`, no Inte
 A PDF bills 1 credit per parsed page, and `search` parses every PDF it returns before the caller has seen the URL. A single long filing can therefore outweigh dozens of ordinary searches.
 
 - Local mode sends `parsers: [{"type": "pdf", "maxPages": 1}, "image"]`. The response is billed 1 credit and carries `numPages` (parsed) and `totalPages` (real). `image` must be listed because parsers left out of a list are disabled.
-- When `numPages < totalPages`, the CLI downloads the file and runs `pdftotext`. In a sample of 60 previously billed PDFs, 49 completed this way; of the other 11, 5 were refused with HTTP 403, 5 failed for other download reasons, and 1 was a scan.
+- When `numPages < totalPages`, the CLI downloads the file and runs `pdftotext`. In two samples of 60 previously billed PDFs, 49 and 40 completed this way. Most of the others were refused downloads (HTTP 403).
 - Fallback for a failed download: `/scrape` with `parsers: []`, which returns the file as base64 in `markdown`. This is 1 credit up to 10 MB and 1 credit per page above it. The response metadata gives the size only after the fact, so the fallback is skipped when `totalPages` is unknown or over 100, or when the failed download already revealed a size over 10 MB.
 - Rejected: `parsers: []` directly in `search`. It costs the same for small files but bills large ones per page, which are the case this exists for.
+- The local page count is compared with `totalPages`. Below 90% the file is treated as the wrong document (sites do serve one-page login notices as PDFs) and the fallback is tried. From 90% up to the full count, the text is kept but marked incomplete.
+- Downloads and `pdftotext` run in child processes that are killed at the deadline. In-process limits are not enough: DNS lookups cannot be interrupted, slow headers reset the socket timeout, and the stock redirect handler reads redirect bodies without limit. `pdftotext` output is capped at 20 MB, because a small file can expand to gigabytes by reusing one page.
 - Rejected: a Python PDF library. It would break D1, and running `pdftotext` as a subprocess keeps untrusted files out of the CLI process and makes the timeout enforceable.
 - `pdftotext` runs without `-layout`, which would interleave the columns of two-column papers. The price is that tables lose their structure.
-- A text layer with fewer than 25 characters per page is treated as a scan, and one with more than 10% unreadable characters as broken. Both keep the preview.
-- The 25-second budget covers all PDFs of one call, because callers often wrap the CLI in a 60-second timeout.
+- A text layer averaging fewer than 25 characters per page is treated as a scan, and one with more than 10% unreadable characters as broken. Both keep the preview. When only some pages lack text (more than 2 and more than 20%), the text is kept but marked incomplete.
+- Callers often wrap the CLI in a 60-second timeout, so PDF work gets 25 seconds per query, shrinking so that the command aims to finish by 50 seconds, with a floor of 8. A long batch can still exceed that, which is why the paid response is written before PDF work starts and replaced atomically afterwards.
 - `extract --query` keeps full parsing by default, since highlights are computed upstream.
 
 ### D11 — one usage log, independent of payload location

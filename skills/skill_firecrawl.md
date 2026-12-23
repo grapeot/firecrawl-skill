@@ -229,7 +229,7 @@ python -m firecrawl_skill extract https://example.com --links --no-only-main-con
 
 `search` and `extract` pay Firecrawl for page 1 of each PDF only, then download the file and extract the full text locally. `raw_content` / `markdown` still holds the whole document, normally for 1–2 credits instead of 1 per page. This needs `pdftotext` (`brew install poppler`); without it, stderr says so and every page is billed.
 
-- Check `pdf.complete` on PDF results. When it is `false`, the text starts with `[firecrawl-skill: this PDF is incomplete ...]`, holds only the first page, and `pdf.reason` says why. Do not treat it as the full document.
+- Check `pdf.complete` on PDF results. When it is `false`, the text starts with `[firecrawl-skill: this PDF is incomplete ...]`, `pdf.included_pages` / `pdf.total_pages` show how much is there (often only page 1), and `pdf.reason` says why. Do not treat it as the full document.
 - Local text has no table structure. When you need tables, or the file is a scan, run `extract --pdf firecrawl <url>`. That costs 1 credit per page, so check `pdf.total_pages` first.
 - `extract --query` uses full Firecrawl parsing on PDFs by default, at 1 credit per page plus highlights.
 
