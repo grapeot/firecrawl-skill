@@ -129,6 +129,26 @@ An agent workflow that needs N independent searches otherwise pays N CLI round-t
 
 No actions, no LLM formats (`json`/`summary`/`question`), no `/extract`, no Interact, and no `/v2/batch/scrape`. `search`, `extract`, and `usage` behavior is unchanged except the two additive `extract` flags.
 
+### D10 — PDFs are completed locally
+
+A PDF bills 1 credit per parsed page, and `search` parses every PDF it returns before the caller has seen the URL. A single long filing can therefore outweigh dozens of ordinary searches.
+
+- Local mode sends `parsers: [{"type": "pdf", "maxPages": 1}, "image"]`. The response is billed 1 credit and carries `numPages` (parsed) and `totalPages` (real). `image` must be listed because parsers left out of a list are disabled.
+- When `numPages < totalPages`, the CLI downloads the file and runs `pdftotext`. In two samples of 60 previously billed PDFs, 49 and 40 completed this way. Most of the others were refused downloads (HTTP 403).
+- Fallback for a failed download: `/scrape` with `parsers: []`, which returns the file as base64 in `markdown`. This is 1 credit up to 10 MB and 1 credit per page above it. The response metadata gives the size only after the fact, so the fallback is skipped when `totalPages` is unknown or over 100, or when the failed download already revealed a size over 10 MB.
+- Rejected: `parsers: []` directly in `search`. It costs the same for small files but bills large ones per page, which are the case this exists for.
+- The local page count is compared with `totalPages`. Below 90% the file is treated as the wrong document (sites do serve one-page login notices as PDFs) and the fallback is tried. From 90% up to the full count, the text is kept but marked incomplete.
+- Downloads and `pdftotext` run in child processes that are killed at the deadline. In-process limits are not enough: DNS lookups cannot be interrupted, slow headers reset the socket timeout, and the stock redirect handler reads redirect bodies without limit. `pdftotext` output is capped at 20 MB, because a small file can expand to gigabytes by reusing one page.
+- Rejected: a Python PDF library. It would break D1, and running `pdftotext` as a subprocess keeps untrusted files out of the CLI process and makes the timeout enforceable.
+- `pdftotext` runs without `-layout`, which would interleave the columns of two-column papers. The price is that tables lose their structure.
+- A text layer averaging fewer than 25 characters per page is treated as a scan, and one with more than 10% unreadable characters as broken. Both keep the preview. When only some pages lack text (at least 2, and more than 20%), the text is kept but marked incomplete. Smaller gaps are reported as `pages_without_text`, since blank and picture-only pages are normal.
+- Callers often wrap the CLI in a 60-second timeout, so PDF work gets 25 seconds per query, shrinking so that the command aims to finish by 50 seconds, with a floor of 8. A long batch can still exceed that, which is why the paid response is written before PDF work starts and replaced atomically afterwards.
+- `extract --query` keeps full parsing by default, since highlights are computed upstream.
+
+### D11 — one usage log, independent of payload location
+
+Payloads follow `--output` and `FIRECRAWL_CLI_OUTPUT_DIR`, so a session that redirects them disappears from the default corpus. The log has its own location (`FIRECRAWL_CLI_USAGE_LOG`, default under `XDG_STATE_HOME`) and is on by default. `start` rows exist because a killed call writes no payload yet may still be billed. Each row is a single `O_APPEND` write, so parallel processes can share the file.
+
 ## API mapping — `scrape`
 
 Upstream: `POST /v2/scrape`, one request per invocation.
@@ -252,7 +272,7 @@ Rules (verified against 212 recorded `search` calls and 164 `extract` calls from
 - A document that was **not returned** (no `raw_content` for search / no `markdown` for extract, e.g. an `x.com/.../all` list page) bills **0**.
 - A returned **plain HTML** document bills **1** (`metadata.creditsUsed` when present, else 1).
 - An **x.com / twitter.com** document bills **30** (`creditsUsed: 30`; 1 base + 29 Grok).
-- A **PDF** document bills **1 × `metadata.numPages`** (the page count is copied into `pages`).
+- A **PDF** document bills **1 × `metadata.numPages`**, the pages Firecrawl parsed (copied into `pages`). In local mode that is 1. If the unparsed-file fallback ran (D10), its charge is added to the document's `credits`, shown as `fallback_credits`, and included in `credits_used`.
 - `--query` on extract adds 4/page (`highlights`); the upstream per-page `creditsUsed` already folds this in, so it is read directly, not re-derived.
 
 Host matching for the X/Twitter rule normalizes case and FQDN trailing dots and requires an exact-or-subdomain match, so `evilx.com`, `x.com.evil.com`, `notx.com`, and `x.com.cn` do **not** qualify. JSON booleans are rejected from billing arithmetic (a `true` credit field is not read as 1).
@@ -282,9 +302,9 @@ Resolution order: `FIRECRAWL_API_KEY` → `ONEPASSWORD_FIRECRAWL_REFERENCE` (via
 
 ## Output files
 
-Auto-named under `FIRECRAWL_CLI_OUTPUT_DIR` (default `./tmp/firecrawl/`): `{command}_{YYYYMMDD_HHMMSS}_{slug}.json`, slug from the query (search) or first URL (extract), same slug rules as tavily-skill. `--output` writes to the given path. Stdout status object: `{command, status: "ok", output_mode: "file", output_path, payload_bytes, summary: {result_count, failed_count, image_count, credits_used}, payload_schema}` plus a `Saved JSON to ...` line on stderr.
+Auto-named under `FIRECRAWL_CLI_OUTPUT_DIR` (default `./tmp/firecrawl/`): `{command}_{YYYYMMDD_HHMMSS}_{slug}_{random}.json`. The random suffix keeps parallel processes apart: names are only precise to the second, and every query without ASCII letters or digits has the slug `payload`. The slug comes from the query (search) or first URL (extract), same slug rules as tavily-skill. `--output` writes to the given path. Stdout status object: `{command, status: "ok", output_mode: "file", output_path, payload_bytes, summary: {result_count, failed_count, image_count, credits_used}, payload_schema}` plus a `Saved JSON to ...` line on stderr.
 
-Batch mode keeps the same file naming but emits one file per query (one shared timestamp, index suffix on slug collision) and a batch status object instead: `{command, status: ok|partial|error, output_mode: "batch", output_dir, input: {queries, concurrency, serial, ...shared search flags}, summary: {query_count, success_count, failed_count, credits_used}, results: [{query, output_path, summary, error}]}`. Failed queries carry `output_path: null` and an `error` object.
+Batch mode keeps the same file naming but emits one file per query (one shared timestamp, one random suffix each) and a batch status object instead: `{command, status: ok|partial|error, output_mode: "batch", output_dir, input: {queries, concurrency, serial, ...shared search flags}, summary: {query_count, success_count, failed_count, credits_used}, results: [{query, output_path, summary, error}]}`. Failed queries carry `output_path: null` and an `error` object.
 
 `scrape` is the deliberate exception to the corpus behavior: it never resolves `FIRECRAWL_CLI_OUTPUT_DIR`, never auto-names a file, and writes only the path given by the required `--output`. Its status object uses the same `{command, status, output_mode: "file", output_path, payload_bytes, summary, payload_schema}` shape, with `summary = {url, format, credits_used}` and `output_path` echoed exactly as supplied. A failed `scrape` writes no file and keeps stdout clean.
 

@@ -64,3 +64,11 @@ def live_usage_pair(credit_usage_fixture, credit_usage_historical_fixture):
     # byApiKey=false shape (what the CLI requests) omits the field entirely.
     historical["periods"][0]["apiKey"] = "Default"
     return credit_usage_fixture, historical
+
+
+@pytest.fixture(autouse=True)
+def isolated_environment(monkeypatch):
+    """Tests never write the user's usage log, and do not depend on whether this machine has
+    pdftotext: PDF handling is 'firecrawl' unless a test opts in to local mode."""
+    monkeypatch.setenv("FIRECRAWL_CLI_USAGE_LOG", "off")
+    monkeypatch.setattr("firecrawl_skill.pdf_local.find_pdftotext", lambda: None)

@@ -9,6 +9,8 @@ a file and reject --stdout before any request; scrape writes captured bytes to a
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import concurrent.futures
 import datetime as dt
 import json
@@ -19,11 +21,15 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
+
+from firecrawl_skill import pdf_local, usage_log
 
 API_BASE = "https://api.firecrawl.dev/v2"
 
@@ -41,6 +47,23 @@ MAX_USAGE_PERIODS = 100
 SCRAPE_HTML_MAX_BYTES = 5 * 1024 * 1024
 SCRAPE_SCREENSHOT_MAX_BYTES = 20 * 1024 * 1024
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+# Local PDF handling (docs/rfc.md D10). In local mode Firecrawl parses one page only.
+PDF_CHOICES = ["local", "firecrawl"]
+PDF_PREVIEW_PAGES = 1
+PDF_BUDGET_SECONDS = 25.0
+# Callers often wrap the CLI in a 60-second timeout. PDF work aims to be done by this point
+# in the command, but a late query still gets the minimum.
+PDF_FINISH_BY_SECONDS = 50.0
+PDF_MIN_BUDGET_SECONDS = 8.0
+# A site copy with slightly fewer pages is probably another edition. Far fewer pages means
+# another document, such as a login notice.
+PDF_MIN_PAGE_RATIO = 0.9
+PDF_WORKERS = 6
+# Unparsed PDFs cost 1 credit up to 10 MB but 1 credit per page above that, and the size
+# is unknown until the file arrives. The page cap bounds the worst case.
+PDF_RAW_FALLBACK_MAX_PAGES = 100
+PDF_RAW_FLAT_RATE_BYTES = 10 * 1024 * 1024
 
 # Upstream billing endpoints. `usage` reads the first; the historical endpoint is the
 # only upstream source of per-period consumption (`--history`). The path is
@@ -92,6 +115,10 @@ class _ScrapeDownloadError(Exception):
 
 class _ScrapeRejected(Exception):
     pass
+
+
+class _WrongPdf(pdf_local.PdfError):
+    """The site returned a readable PDF, but not the document Firecrawl saw."""
 
 
 # ---------------------------------------------------------------------------
@@ -275,6 +302,16 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Include raw page content in each result (default: {DEFAULT_RAW_CONTENT})",
     )
     search_parser.add_argument(
+        "--pdf",
+        choices=PDF_CHOICES,
+        default=None,
+        help=(
+            "PDF handling: 'local' pays Firecrawl for page 1 only, then downloads the file and "
+            "extracts the full text on this machine; 'firecrawl' has Firecrawl parse every page "
+            "at 1 credit per page (default: local when pdftotext is installed, else firecrawl)"
+        ),
+    )
+    search_parser.add_argument(
         "--timeout",
         type=int,
         default=DEFAULT_TIMEOUT,
@@ -333,6 +370,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--chunks-per-source",
         type=int,
         help="Accepted for compatibility; Firecrawl highlights have no chunk-count control and this is ignored",
+    )
+    extract_parser.add_argument(
+        "--pdf",
+        choices=PDF_CHOICES,
+        default=None,
+        help=(
+            "PDF handling: 'local' pays Firecrawl for page 1 only, then downloads the file and "
+            "extracts the full text on this machine; 'firecrawl' has Firecrawl parse every page "
+            "at 1 credit per page (default: local when pdftotext is installed, "
+            "else firecrawl; also firecrawl with --query, whose highlights need the parsed text)"
+        ),
     )
     extract_parser.add_argument(
         "--timeout",
@@ -636,6 +684,7 @@ def _validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) ->
             parser.error("--chunks-per-source requires --query.")
         if args.only_main_content and args.no_only_main_content:
             parser.error("Use either --only-main-content or --no-only-main-content, not both.")
+        _validate_pdf_mode(parser, args)
         return
 
     has_positional_query = args.query is not None
@@ -682,6 +731,12 @@ def _validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) ->
             "--image-descriptions is not supported by Firecrawl "
             "(image results carry URLs and dimensions only)."
         )
+    _validate_pdf_mode(parser, args)
+
+
+def _validate_pdf_mode(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    if args.pdf == "local" and pdf_local.find_pdftotext() is None:
+        parser.error("--pdf local needs the pdftotext binary (poppler); install it or use --pdf firecrawl.")
 
 
 # ---------------------------------------------------------------------------
@@ -705,6 +760,30 @@ def _with_query(args: argparse.Namespace, query: str) -> argparse.Namespace:
     return local
 
 
+def _pdf_mode(args: argparse.Namespace) -> str:
+    """Resolve --pdf. Highlights are computed upstream from the parsed text, so an extract
+    with --query keeps full Firecrawl parsing unless local is asked for explicitly."""
+    if args.pdf:
+        return args.pdf
+    if args.command == "extract" and args.query:
+        return "firecrawl"
+    return "local" if pdf_local.find_pdftotext() else "firecrawl"
+
+
+def _print_pdf_note(args: argparse.Namespace) -> None:
+    if args.pdf is None and pdf_local.find_pdftotext() is None:
+        print(
+            "Note: pdftotext not found, so Firecrawl parses every PDF page at 1 credit per page. "
+            "Install poppler to extract PDFs locally.",
+            file=sys.stderr,
+        )
+
+
+def _pdf_preview_parsers() -> list[Any]:
+    # Listing parsers turns off the ones left out, so image OCR has to be named to stay on.
+    return [{"type": "pdf", "maxPages": PDF_PREVIEW_PAGES}, "image"]
+
+
 def _build_search_request(args: argparse.Namespace) -> dict[str, Any]:
     sources: list[str] = ["news"] if args.topic == "news" else ["web"]
     if args.include_images:
@@ -718,6 +797,8 @@ def _build_search_request(args: argparse.Namespace) -> dict[str, Any]:
     }
     if args.raw_content != "off":
         request["scrapeOptions"] = {"formats": ["markdown"]}
+        if _pdf_mode(args) == "local":
+            request["scrapeOptions"]["parsers"] = _pdf_preview_parsers()
 
     tbs = _build_tbs(args)
     if tbs:
@@ -750,6 +831,8 @@ def _build_extract_request(args: argparse.Namespace, url: str) -> dict[str, Any]
         "formats": _build_extract_formats(args),
         "timeout": args.timeout * 1000,
     }
+    if _pdf_mode(args) == "local":
+        request["parsers"] = _pdf_preview_parsers()
     if args.only_main_content:
         request["onlyMainContent"] = True
     elif args.no_only_main_content:
@@ -1136,8 +1219,227 @@ def _cost_documents(results: list[dict[str, Any]], content_key: str) -> list[dic
         kind, credits, extra = _document_cost(item.get("url"), metadata, credits)
         entry: dict[str, Any] = {"url": item.get("url"), "kind": kind, "credits": credits}
         entry.update(extra)
+        fallback = (item.get("pdf") or {}).get("fallback_credits") if isinstance(item.get("pdf"), dict) else None
+        if fallback:
+            entry["credits"] = (credits or 0) + fallback
+            entry["fallback_credits"] = fallback
         documents.append(entry)
     return documents
+
+
+# ---------------------------------------------------------------------------
+# Local PDF text (docs/rfc.md D10)
+# ---------------------------------------------------------------------------
+
+
+def _is_pdf_result(url: Any, metadata: Any) -> bool:
+    if not isinstance(metadata, dict):
+        return False
+    if _document_kind(url, metadata) == "pdf":
+        return True
+    parsed, total = _as_int(metadata.get("numPages")), _as_int(metadata.get("totalPages"))
+    return parsed is not None and total is not None and total > parsed
+
+
+def _pdf_deadline(started: float) -> float:
+    """When PDF work must stop, as a `time.monotonic()` value; `started` is the command start."""
+    now = time.monotonic()
+    budget = min(PDF_BUDGET_SECONDS, started + PDF_FINISH_BY_SECONDS - now)
+    return now + max(budget, PDF_MIN_BUDGET_SECONDS)
+
+
+def _fetch_raw_pdf_via_firecrawl(url: str, dest: Path, api_key: str, timeout: float) -> tuple[str | None, int]:
+    """Ask Firecrawl for the unparsed file. Returns (error or None, credits charged)."""
+    request = {"url": url, "formats": ["markdown"], "parsers": [], "timeout": int(timeout * 1000)}
+    status, payload = _post_json("/scrape", request, api_key, timeout)
+    if status is None:
+        return "the Firecrawl fallback got no response and may have been billed", 0
+    if _exit_code_for(status, payload) != EXIT_OK:
+        return "the Firecrawl fallback failed", 0
+    credits = _scrape_credits_used(payload or {}) or 0
+    data = (payload or {}).get("data")
+    encoded = data.get("markdown") if isinstance(data, dict) else None
+    try:
+        body = base64.b64decode(encoded or "", validate=True)
+    except (binascii.Error, ValueError):
+        body = b""
+    if b"%PDF" not in body[:1024]:
+        return "the Firecrawl fallback did not return a PDF", credits
+    dest.write_bytes(body)
+    return None, credits
+
+
+def _raw_fallback_allowed(total_pages: int | None, size: int | None) -> bool:
+    if total_pages is None or total_pages > PDF_RAW_FALLBACK_MAX_PAGES:
+        return False
+    return size is None or size <= PDF_RAW_FLAT_RATE_BYTES
+
+
+def _read_pdf(path: Path, pdftotext: str, total_pages: int | None, deadline: float) -> pdf_local.PdfText:
+    document = pdf_local.pdf_to_text(path, pdftotext, deadline - time.monotonic())
+    if total_pages is not None and document.pages < PDF_MIN_PAGE_RATIO * total_pages:
+        raise _WrongPdf(f"the downloaded file has {document.pages} page(s) instead of {total_pages}")
+    return document
+
+
+def _full_pdf_text(url: str, total_pages: int | None, api_key: str, pdftotext: str, deadline: float) -> dict[str, Any]:
+    """Get the text of one PDF without paying per page.
+
+    Returns {source, document, credits, reason}. document is None when only the preview page
+    is available, and reason then says why.
+    """
+    outcome: dict[str, Any] = {"source": "preview", "document": None, "credits": 0, "reason": None}
+    try:
+        with tempfile.TemporaryDirectory(prefix="firecrawl-pdf-") as folder:
+            path = Path(folder) / "file.pdf"
+            size: int | None = None
+            try:
+                size = pdf_local.fetch_pdf(url, path, deadline - time.monotonic())
+                fetched = True
+            except pdf_local.PdfError as exc:
+                fetched, size, outcome["reason"] = False, exc.size, str(exc)
+            if fetched:
+                try:
+                    document = _read_pdf(path, pdftotext, total_pages, deadline)
+                    outcome.update(source="local", document=document)
+                    return outcome
+                except _WrongPdf as exc:
+                    outcome["reason"] = str(exc)
+            remaining = deadline - time.monotonic()
+            # A wrong document says nothing about the size of the right one.
+            if remaining < 2 or not _raw_fallback_allowed(total_pages, None if fetched else size):
+                return outcome
+            error, outcome["credits"] = _fetch_raw_pdf_via_firecrawl(url, path, api_key, remaining)
+            if error:
+                outcome["reason"] += f"; {error}"
+                return outcome
+            document = _read_pdf(path, pdftotext, total_pages, deadline)
+            outcome.update(source="firecrawl_raw", document=document, reason=None)
+    except pdf_local.PdfError as exc:
+        outcome["reason"] = str(exc)
+    except Exception as exc:  # one odd file must never fail a call that is already paid for
+        outcome["reason"] = f"unexpected error: {type(exc).__name__}"
+    return outcome
+
+
+def _pdf_notice(coverage: str, reason: str | None, total: int | None) -> str:
+    cost = f"about {total} credits" if total else "1 credit per page"
+    return (
+        f"[firecrawl-skill: this PDF is incomplete. {coverage} ({reason}). "
+        f"To have Firecrawl parse all of it, run: extract --pdf firecrawl <url> ({cost}).]\n\n"
+    )
+
+
+def _mark_incomplete(item: dict[str, Any], text: str, content_key: str, info: dict[str, Any], coverage: str) -> None:
+    item[content_key] = _pdf_notice(coverage, info["reason"], info["total_pages"]) + text
+    item["pdf"] = info
+
+
+def _mark_preview(entry: _PendingPdf, content_key: str, reason: str | None) -> None:
+    coverage = f"Only the first {entry.included} of {entry.total or 'an unknown number of'} pages are included"
+    info = _pdf_info("preview", entry.included, entry.total, reason)
+    _mark_incomplete(entry.item, entry.preview, content_key, info, coverage)
+
+
+def _apply_pdf_outcome(entry: _PendingPdf, content_key: str, outcome: dict[str, Any]) -> None:
+    item, total = entry.item, entry.total
+    document: pdf_local.PdfText | None = outcome["document"]
+    if document is None:
+        _mark_preview(entry, content_key, outcome["reason"])
+    else:
+        expected = max(total or 0, document.pages)
+        if document.has_scanned_sections:
+            with_text = document.pages - document.sparse_pages
+            reason = f"{document.sparse_pages} pages have no text layer and are probably scans"
+            info = _pdf_info(outcome["source"], with_text, expected, reason)
+            _mark_incomplete(item, document.text, content_key, info, f"Text was found on {with_text} of {expected} pages")
+        elif document.pages < expected:
+            reason = "the downloaded file is shorter than the one Firecrawl saw"
+            info = _pdf_info(outcome["source"], document.pages, expected, reason)
+            _mark_incomplete(item, document.text, content_key, info, f"{document.pages} of {expected} pages are included")
+        else:
+            item[content_key] = document.text
+            item["pdf"] = _pdf_info(outcome["source"], document.pages, expected, None)
+        if document.sparse_pages:
+            item["pdf"]["pages_without_text"] = document.sparse_pages
+    if outcome["credits"]:
+        item["pdf"]["fallback_credits"] = outcome["credits"]
+    info = item["pdf"]
+    if not info["complete"]:
+        print(
+            f"Warning: PDF incomplete, {info['included_pages']} of {info['total_pages'] or 'unknown'} pages: "
+            f"{item.get('url')} ({info['reason']})",
+            file=sys.stderr,
+        )
+
+
+class _PendingPdf(NamedTuple):
+    item: dict[str, Any]
+    preview: str
+    included: int
+    total: int | None
+
+
+def _pending_pdfs(results: list[dict[str, Any]], content_key: str) -> list[_PendingPdf]:
+    """PDF results whose text is only a preview. They are marked incomplete right away, so an
+    early copy of the payload is honest too; PDFs that arrived whole are labelled as such."""
+    pending: list[_PendingPdf] = []
+    for item in results:
+        metadata = item.get("metadata")
+        if not isinstance(item.get(content_key), str) or not _is_pdf_result(item.get("url"), metadata):
+            continue
+        included = _as_int(metadata.get("numPages")) or PDF_PREVIEW_PAGES
+        total = _as_int(metadata.get("totalPages"))
+        if total is not None and included >= total:
+            item["pdf"] = _pdf_info("firecrawl", included, total, None)
+        else:
+            pending.append(_PendingPdf(item, item[content_key], included, total))
+            _mark_preview(pending[-1], content_key, "the call ended before the full text was fetched")
+    return pending
+
+
+def _complete_pdfs(
+    pending: list[_PendingPdf], content_key: str, api_key: str, deadline: float
+) -> int:
+    """Replace one-page PDF previews with the full text, in place. Returns extra credits."""
+    pdftotext = pdf_local.find_pdftotext()
+    if not pending or pdftotext is None:
+        return 0
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=min(PDF_WORKERS, len(pending)))
+    completed = False
+    try:
+        futures = [
+            executor.submit(_full_pdf_text, str(entry.item.get("url")), entry.total, api_key, pdftotext, deadline)
+            for entry in pending
+        ]
+        outcomes = [future.result() for future in futures]
+        completed = True
+    finally:
+        # As in batch search: on Ctrl-C, do not block on downloads still in flight.
+        executor.shutdown(wait=completed, cancel_futures=not completed)
+    for entry, outcome in zip(pending, outcomes):
+        _apply_pdf_outcome(entry, content_key, outcome)
+    return sum(outcome["credits"] for outcome in outcomes)
+
+
+def _pdf_info(source: str, included: int, total: int | None, reason: str | None) -> dict[str, Any]:
+    return {
+        "text_source": source,
+        "included_pages": included,
+        "total_pages": total,
+        "complete": total is not None and included >= total,
+        "reason": reason,
+    }
+
+
+def _pdf_counts(results: list[dict[str, Any]]) -> dict[str, int]:
+    """PDF results by text source, for the usage log."""
+    counts: dict[str, int] = {}
+    for item in results:
+        info = item.get("pdf")
+        if isinstance(info, dict):
+            counts[info["text_source"]] = counts.get(info["text_source"], 0) + 1
+    return counts
 
 
 def _normalize_extract_result(args: argparse.Namespace, url: str, response: dict[str, Any]) -> dict[str, Any]:
@@ -1254,7 +1556,14 @@ def _write_payload_file(payload: dict[str, Any], target: Path) -> int:
     """Write the full payload as pretty JSON; returns the UTF-8 byte length."""
     text = json.dumps(payload, ensure_ascii=False, indent=2)
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(text, encoding="utf-8")
+    if target.is_file():
+        # Replacing an early copy or an older file: never leave it half-written.
+        real = target.resolve()
+        partial = real.with_name(f".{real.name}.{os.getpid()}.tmp")
+        partial.write_text(text, encoding="utf-8")
+        os.replace(partial, real)
+    else:
+        target.write_text(text, encoding="utf-8")
     return len(text.encode("utf-8"))
 
 
@@ -1287,6 +1596,12 @@ def _slugify(value: str, max_length: int = 48) -> str:
     return slug[:max_length].rstrip("_") or "payload"
 
 
+def _unique_suffix() -> str:
+    """Keeps auto-named files apart. Many processes can start in the same second, and every
+    query without ASCII letters or digits has the same slug, so the name needs more."""
+    return uuid.uuid4().hex[:8]
+
+
 def _default_output_path(args: argparse.Namespace) -> str:
     timestamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
     if args.command == "search":
@@ -1296,7 +1611,7 @@ def _default_output_path(args: argparse.Namespace) -> str:
     else:
         seed = args.urls[0]
     slug = _slugify(seed)
-    return str(get_default_output_dir() / f"{args.command}_{timestamp}_{slug}.json")
+    return str(get_default_output_dir() / f"{args.command}_{timestamp}_{slug}_{_unique_suffix()}.json")
 
 
 def _resolve_output_path(args: argparse.Namespace) -> str | None:
@@ -1315,16 +1630,16 @@ def _resolve_output_path(args: argparse.Namespace) -> str | None:
 def _batch_output_paths(queries: list[str]) -> list[str]:
     """One output path per query under the default output dir.
 
-    Shares the `{command}_{timestamp}_{slug}.json` scheme with single mode. One batch
-    shares a timestamp; a slug collision (two queries reducing to the same slug, or an
-    existing corpus file) appends an index so every query keeps its own file.
+    Shares the naming scheme of single mode, with one timestamp for the whole batch. The
+    random suffix separates queries and processes; the loop below only guards against the
+    remote chance of a repeat.
     """
     timestamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
     out_dir = get_default_output_dir()
     used: set[str] = set()
     paths: list[str] = []
     for query in queries:
-        base = f"search_{timestamp}_{_slugify(query)}"
+        base = f"search_{timestamp}_{_slugify(query)}_{_unique_suffix()}"
         candidate = f"{base}.json"
         suffix = 1
         while candidate in used or (out_dir / candidate).exists():
@@ -1462,32 +1777,62 @@ def _print_search_notes(args: argparse.Namespace) -> None:
             "Note: --raw-content text maps to markdown (Firecrawl has no text tier).",
             file=sys.stderr,
         )
+    if args.raw_content != "off":
+        _print_pdf_note(args)
+
+
+def _save_checkpoint(payload: dict[str, Any], output: str | None) -> None:
+    """Save the paid response before slow PDF work, so a killed process does not lose it."""
+    if not output:
+        return
+    target = Path(output).expanduser()
+    if target.exists() and not target.is_file():
+        return  # a stream such as /dev/stdout must receive the payload only once
+    try:
+        _write_payload_file(payload, target)
+    except OSError as exc:
+        print(f"Warning: could not save an early copy to {output}: {exc}", file=sys.stderr)
 
 
 def _run_single_search(
-    args: argparse.Namespace, query: str, api_key: str
+    args: argparse.Namespace, query: str, api_key: str, output: str | None, started: float
 ) -> tuple[int, dict[str, Any] | None, dict[str, Any] | None]:
     local = _with_query(args, query)
     request = _build_search_request(local)
+    call = usage_log.Call("search", [query], output or str(get_default_output_dir()))
     status, payload = _post_json("/search", request, api_key, local.timeout)
     code = _exit_code_for(status, payload)
     if code != EXIT_OK:
-        return code, None, {"http_status": status, "error": _error_message(status, payload)}
-    return EXIT_OK, _normalize_search_response(local, payload or {}), None
+        message = _error_message(status, payload)
+        call.finish(code, error=message)
+        return code, None, {"http_status": status, "error": message}
+    normalized = _normalize_search_response(local, payload or {})
+    data = normalized["data"]
+    if args.raw_content != "off" and _pdf_mode(args) == "local":
+        pending = _pending_pdfs(data["results"], "raw_content")
+        if pending:
+            _save_checkpoint(normalized, output)
+            extra = _complete_pdfs(pending, "raw_content", api_key, _pdf_deadline(started))
+            if extra and _as_int(data["credits_used"]) is not None:
+                data["credits_used"] += extra
+            data["cost_breakdown"] = _search_cost_breakdown(data["results"], data["credits_used"])
+    call.finish(EXIT_OK, normalized["data"]["credits_used"], pdf=_pdf_counts(normalized["data"]["results"]))
+    return EXIT_OK, normalized, None
 
 
 def run_search(
     args: argparse.Namespace, api_key: str
 ) -> tuple[int, dict[str, Any] | None, dict[str, Any] | None]:
+    started = time.monotonic()
     if _is_batch(args):
-        return run_search_batch(args, api_key)
+        return run_search_batch(args, api_key, started)
     _print_credit_estimate("search", _estimate_search_credits(args))
     _print_search_notes(args)
-    return _run_single_search(args, args.query, api_key)
+    return _run_single_search(args, args.query, api_key, args.output, started)
 
 
 def run_search_batch(
-    args: argparse.Namespace, api_key: str
+    args: argparse.Namespace, api_key: str, started: float
 ) -> tuple[int, dict[str, Any] | None, dict[str, Any] | None]:
     """Run one query per `--query` value, in parallel by default.
 
@@ -1507,7 +1852,11 @@ def run_search_batch(
 
     def work(index: int) -> tuple[int, dict[str, Any] | None, dict[str, Any] | None]:
         try:
-            return _run_single_search(args, queries[index], api_key)
+            outcome = _run_single_search(args, queries[index], api_key, paths[index], started)
+            if outcome[1] is not None:
+                # Written here, not after the batch: a kill must not lose finished queries.
+                _write_payload_file(outcome[1], Path(paths[index]))
+            return outcome
         except Exception as exc:  # one bad query must never abort the batch
             return EXIT_REJECTED, None, {"http_status": None, "error": f"unexpected error: {exc}"}
 
@@ -1538,7 +1887,6 @@ def run_search_batch(
         code, payload, error = outcome or (EXIT_REJECTED, None, None)
         if code == EXIT_OK and payload is not None:
             target = Path(paths[index])
-            _write_payload_file(payload, target)
             summary = _payload_summary(payload)
             entries.append(
                 {"query": queries[index], "output_path": str(target), "summary": summary, "error": None}
@@ -1721,26 +2069,36 @@ def _materialize_scrape(args: argparse.Namespace, response: dict[str, Any]) -> d
 def run_scrape(
     args: argparse.Namespace, api_key: str
 ) -> tuple[int, dict[str, Any] | None, dict[str, Any] | None]:
+    call = usage_log.Call("scrape", [args.url], args.output)
+    code, status, error, credits = _run_scrape(args, api_key)
+    call.finish(code, credits, error=(error or {}).get("error"))
+    return code, status, error
+
+
+def _run_scrape(
+    args: argparse.Namespace, api_key: str
+) -> tuple[int, dict[str, Any] | None, dict[str, Any] | None, int | None]:
     status, payload = _post_json("/scrape", _build_scrape_request(args), api_key, args.timeout)
     code = _exit_code_for(status, payload)
     if code != EXIT_OK or not isinstance(payload, dict):
         return code if code != EXIT_OK else EXIT_REJECTED, None, {
             "http_status": status,
             "error": _error_message(status, payload if isinstance(payload, dict) else None),
-        }
+        }, None
+    credits = _capture_credits(payload)
     try:
-        return EXIT_OK, _materialize_scrape(args, payload), None
+        return EXIT_OK, _materialize_scrape(args, payload), None, credits
     except _ScrapeTooLarge:
         return EXIT_REJECTED, None, {
             "http_status": status,
             "error": f"payload exceeds --max-bytes ({_effective_scrape_max_bytes(args)})",
-        }
+        }, credits
     except _ScrapeDownloadError as exc:
-        return EXIT_NETWORK_SERVER, None, {"http_status": None, "error": str(exc)}
+        return EXIT_NETWORK_SERVER, None, {"http_status": None, "error": str(exc)}, credits
     except _ScrapeRejected as exc:
-        return EXIT_REJECTED, None, {"http_status": status, "error": str(exc)}
+        return EXIT_REJECTED, None, {"http_status": status, "error": str(exc)}, credits
     except OSError:
-        return EXIT_NETWORK_SERVER, None, {"http_status": None, "error": "failed to write scrape output"}
+        return EXIT_NETWORK_SERVER, None, {"http_status": None, "error": "failed to write scrape output"}, credits
 
 
 def run_extract(
@@ -1762,12 +2120,15 @@ def run_extract(
             "Note: --format text maps to markdown (Firecrawl has no text tier).",
             file=sys.stderr,
         )
+    _print_pdf_note(args)
 
     results: list[dict[str, Any]] = []
     failed_results: list[dict[str, Any]] = []
     total_credits = 0
     image_count = 0
     first_error: tuple[int, str] | None = None
+    started = time.monotonic()
+    call = usage_log.Call("extract", list(args.urls), args.output or str(get_default_output_dir()))
 
     for url in args.urls:
         status, payload = _post_json("/scrape", _build_extract_request(args, url), api_key, args.timeout)
@@ -1785,40 +2146,51 @@ def run_extract(
         if first_error is None:
             first_error = (code, f"scrape failed for {url}: {_error_message(status, payload)}")
 
-    payload_out = {
-        "command": "extract",
-        "input": {
-            "urls": args.urls,
-            "extract_depth": args.extract_depth or DEFAULT_EXTRACT_DEPTH,
-            "format": args.format,
-            "query": args.query,
-            "chunks_per_source": args.chunks_per_source,
-            "include_images": args.include_images,
-            "include_favicon": args.include_favicon,
-            "timeout": args.timeout,
-        },
-        "data": {
-            "results": results,
-            "failed_results": failed_results,
-            "credits_used": total_credits if total_credits else None,
-            "cost_breakdown": _build_cost_breakdown(
-                0,
-                _cost_documents(results, "markdown"),
-                total_credits if total_credits else None,
-            ),
-            "result_count": len(results),
-            "failed_count": len(failed_results),
-            "image_count": image_count,
-        },
-    }
+    def build_payload() -> dict[str, Any]:
+        return {
+            "command": "extract",
+            "input": {
+                "urls": args.urls,
+                "extract_depth": args.extract_depth or DEFAULT_EXTRACT_DEPTH,
+                "format": args.format,
+                "query": args.query,
+                "chunks_per_source": args.chunks_per_source,
+                "include_images": args.include_images,
+                "include_favicon": args.include_favicon,
+                "timeout": args.timeout,
+            },
+            "data": {
+                "results": results,
+                "failed_results": failed_results,
+                "credits_used": total_credits if total_credits else None,
+                "cost_breakdown": _build_cost_breakdown(
+                    0,
+                    _cost_documents(results, "markdown"),
+                    total_credits if total_credits else None,
+                ),
+                "result_count": len(results),
+                "failed_count": len(failed_results),
+                "image_count": image_count,
+            },
+        }
+
+    if _pdf_mode(args) == "local":
+        pending = _pending_pdfs(results, "markdown")
+        if pending:
+            _save_checkpoint(build_payload(), args.output)
+            total_credits += _complete_pdfs(pending, "markdown", api_key, _pdf_deadline(started))
+    payload_out = build_payload()
 
     if not results:
         code, message = first_error or (EXIT_NETWORK_SERVER, "all scrapes failed")
+        call.finish(code, error=message)
         return code, None, {"http_status": None, "error": message}
 
+    partial_error: str | None = None
     if failed_results:
-        _, message = first_error or (EXIT_OK, "")
-        print(f"Warning: {message}", file=sys.stderr)
+        _, partial_error = first_error or (EXIT_OK, "")
+        print(f"Warning: {partial_error}", file=sys.stderr)
+    call.finish(EXIT_OK, total_credits or None, error=partial_error, pdf=_pdf_counts(results))
     return EXIT_OK, payload_out, None
 
 
@@ -1884,6 +2256,10 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return EXIT_AUTH
+
+    if args.command == "extract" or (args.command == "search" and not _is_batch(args)):
+        # Fixed up front so an early copy and the final payload share one file.
+        args.output = _resolve_output_path(args)
 
     try:
         if args.command == "search":
