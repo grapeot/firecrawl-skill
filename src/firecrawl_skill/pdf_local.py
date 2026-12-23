@@ -36,8 +36,8 @@ MAX_TEXT_BYTES = 20 * 1024 * 1024
 SOCKET_TIMEOUT = 10.0
 MIN_CHARS_PER_PAGE = 25
 MAX_UNREADABLE_RATIO = 0.1
-# A few blank or picture-only pages are normal; more than this suggests scanned sections.
-MAX_SPARSE_PAGES = 2
+# A blank or picture-only page is normal; more than this suggests scanned sections.
+MAX_SPARSE_PAGES = 1
 MAX_SPARSE_RATIO = 0.2
 _CHUNK = 64 * 1024
 _READABILITY_SAMPLE = 200_000

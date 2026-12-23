@@ -188,7 +188,7 @@ python -m firecrawl_skill search \
 
 Batch mode (one or more `--query`) runs with `ThreadPoolExecutor`, `--concurrency N` workers (default 4) or sequentially with `--serial` (`--serial` overrides `--concurrency` and equals `--concurrency 1`). The positional query and `--query` are mutually exclusive; both or neither is a usage error (exit 2). Batch search rejects `--output` because each query writes to its own file. Neither single-query nor batch `search` accepts `--stdout`.
 
-Batch mode preserves the one-query-one-file corpus invariant: each query writes its own full payload to an auto-named `search_{timestamp}_{slug}.json` under `FIRECRAWL_CLI_OUTPUT_DIR` (or `./tmp/firecrawl/`), with an index suffix if two queries slugify to the same name. Stdout returns exactly one batch status object, not the result content:
+Batch mode preserves the one-query-one-file corpus invariant: each query writes its own full payload to an auto-named `search_{timestamp}_{slug}_{random}.json` under `FIRECRAWL_CLI_OUTPUT_DIR` (or `./tmp/firecrawl/`). Stdout returns exactly one batch status object, not the result content:
 
 ```json
 {

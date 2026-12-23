@@ -3,6 +3,7 @@ import argparse
 import contextlib
 import json
 import os
+import re
 import time
 from pathlib import Path
 
@@ -711,7 +712,7 @@ def test_default_output_path_usage(tmp_path, monkeypatch):
     args = parse(["usage"])
     path = cli._default_output_path(args)
     assert path.startswith(str(tmp_path))
-    assert "usage_" in path and path.endswith("_credits.json")
+    assert re.fullmatch(r"usage_\d{8}_\d{6}_credits_[0-9a-f]{8}\.json", Path(path).name)
 
 
 # ---------------------------------------------------------------------------

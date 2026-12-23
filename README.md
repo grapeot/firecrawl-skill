@@ -87,7 +87,7 @@ python -m firecrawl_skill search --query "q1" --query "q2" --query "q3"
 
 Batch mode runs the queries in parallel with `concurrent.futures.ThreadPoolExecutor` (no new dependencies), at `--concurrency N` workers (default 4) or sequentially with `--serial`. `--serial` wins over `--concurrency` and is equivalent to `--concurrency 1`. The positional query and `--query` are mutually exclusive; giving both, or neither, is a usage error (exit 2). `--output` applies only to single-query search and is rejected in batch mode. `search` never accepts `--stdout`.
 
-Batch mode preserves the one-query-one-file corpus invariant: each query writes its own full-payload JSON file under `FIRECRAWL_CLI_OUTPUT_DIR` (or `./tmp/firecrawl/`), auto-named `search_{timestamp}_{slug}.json` with an index suffix on slug collision. Stdout carries exactly one batch status object — one entry per query plus aggregate counts and summed credits:
+Batch mode preserves the one-query-one-file corpus invariant: each query writes its own full-payload JSON file under `FIRECRAWL_CLI_OUTPUT_DIR` (or `./tmp/firecrawl/`), auto-named `search_{timestamp}_{slug}_{random}.json`, so parallel processes never share a file. Stdout carries exactly one batch status object — one entry per query plus aggregate counts and summed credits:
 
 ```json
 {
@@ -202,7 +202,7 @@ Firecrawl charges 1 credit per parsed PDF page, so one 800-page filing in a sear
 
 The page count is checked against Firecrawl's, so a login notice served as a PDF is not mistaken for the document. Whenever text is missing (only page 1, scanned sections, or a shorter edition), the text starts with a `[firecrawl-skill: this PDF is incomplete ...]` notice, `pdf.complete` is `false`, and stderr carries a warning.
 
-In local mode every PDF result has a `pdf` object: `{text_source, included_pages, total_pages, complete, reason}`, where `text_source` is `local`, `firecrawl_raw`, `preview`, or `firecrawl` (a one-page PDF that was already complete), plus `fallback_credits` when step 3 cost anything.
+In local mode every PDF result has a `pdf` object: `{text_source, included_pages, total_pages, complete, reason}`, where `text_source` is `local`, `firecrawl_raw`, `preview`, or `firecrawl` (a one-page PDF that was already complete), plus `fallback_credits` when step 3 cost anything and `pages_without_text` when some pages were blank, pictures, or scans.
 
 Local extraction is plain text: table layout and headings are lost. Use `--pdf firecrawl` to have Firecrawl parse every page to markdown at 1 credit per page, for example for tables or scans. `extract --query` defaults to `firecrawl`, because highlights are computed from the parsed text.
 

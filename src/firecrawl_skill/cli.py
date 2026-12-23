@@ -25,8 +25,9 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from firecrawl_skill import pdf_local, usage_log
 
@@ -1329,43 +1330,60 @@ def _pdf_notice(coverage: str, reason: str | None, total: int | None) -> str:
     )
 
 
-def _incomplete_pdf(item: dict[str, Any], text: str, content_key: str, info: dict[str, Any], coverage: str) -> None:
-    """Make a gap visible in all three places a reader might look."""
+def _mark_incomplete(item: dict[str, Any], text: str, content_key: str, info: dict[str, Any], coverage: str) -> None:
     item[content_key] = _pdf_notice(coverage, info["reason"], info["total_pages"]) + text
     item["pdf"] = info
-    print(f"Warning: PDF incomplete: {item.get('url')}: {coverage} ({info['reason']})", file=sys.stderr)
 
 
-def _apply_pdf_outcome(
-    item: dict[str, Any], content_key: str, included: int, total: int | None, outcome: dict[str, Any]
-) -> None:
+def _mark_preview(entry: _PendingPdf, content_key: str, reason: str | None) -> None:
+    coverage = f"Only the first {entry.included} of {entry.total or 'an unknown number of'} pages are included"
+    info = _pdf_info("preview", entry.included, entry.total, reason)
+    _mark_incomplete(entry.item, entry.preview, content_key, info, coverage)
+
+
+def _apply_pdf_outcome(entry: _PendingPdf, content_key: str, outcome: dict[str, Any]) -> None:
+    item, total = entry.item, entry.total
     document: pdf_local.PdfText | None = outcome["document"]
     if document is None:
-        coverage = f"Only the first {included} of {total or 'an unknown number of'} pages are included"
-        info = _pdf_info("preview", included, total, outcome["reason"])
-        _incomplete_pdf(item, item[content_key], content_key, info, coverage)
+        _mark_preview(entry, content_key, outcome["reason"])
     else:
         expected = max(total or 0, document.pages)
         if document.has_scanned_sections:
             with_text = document.pages - document.sparse_pages
             reason = f"{document.sparse_pages} pages have no text layer and are probably scans"
             info = _pdf_info(outcome["source"], with_text, expected, reason)
-            _incomplete_pdf(item, document.text, content_key, info, f"Text was found on {with_text} of {expected} pages")
+            _mark_incomplete(item, document.text, content_key, info, f"Text was found on {with_text} of {expected} pages")
         elif document.pages < expected:
             reason = "the downloaded file is shorter than the one Firecrawl saw"
             info = _pdf_info(outcome["source"], document.pages, expected, reason)
-            _incomplete_pdf(item, document.text, content_key, info, f"{document.pages} of {expected} pages are included")
+            _mark_incomplete(item, document.text, content_key, info, f"{document.pages} of {expected} pages are included")
         else:
             item[content_key] = document.text
             item["pdf"] = _pdf_info(outcome["source"], document.pages, expected, None)
+        if document.sparse_pages:
+            item["pdf"]["pages_without_text"] = document.sparse_pages
     if outcome["credits"]:
         item["pdf"]["fallback_credits"] = outcome["credits"]
+    info = item["pdf"]
+    if not info["complete"]:
+        print(
+            f"Warning: PDF incomplete, {info['included_pages']} of {info['total_pages'] or 'unknown'} pages: "
+            f"{item.get('url')} ({info['reason']})",
+            file=sys.stderr,
+        )
 
 
-def _pending_pdfs(results: list[dict[str, Any]], content_key: str) -> list[tuple[dict[str, Any], int, int | None]]:
-    """PDF results whose text is only a preview, as (item, included pages, total pages).
-    PDFs that Firecrawl already returned whole are labelled on the way."""
-    pending: list[tuple[dict[str, Any], int, int | None]] = []
+class _PendingPdf(NamedTuple):
+    item: dict[str, Any]
+    preview: str
+    included: int
+    total: int | None
+
+
+def _pending_pdfs(results: list[dict[str, Any]], content_key: str) -> list[_PendingPdf]:
+    """PDF results whose text is only a preview. They are marked incomplete right away, so an
+    early copy of the payload is honest too; PDFs that arrived whole are labelled as such."""
+    pending: list[_PendingPdf] = []
     for item in results:
         metadata = item.get("metadata")
         if not isinstance(item.get(content_key), str) or not _is_pdf_result(item.get("url"), metadata):
@@ -1375,13 +1393,13 @@ def _pending_pdfs(results: list[dict[str, Any]], content_key: str) -> list[tuple
         if total is not None and included >= total:
             item["pdf"] = _pdf_info("firecrawl", included, total, None)
         else:
-            item["pdf"] = _pdf_info("preview", included, total, "the full text has not been fetched yet")
-            pending.append((item, included, total))
+            pending.append(_PendingPdf(item, item[content_key], included, total))
+            _mark_preview(pending[-1], content_key, "the call ended before the full text was fetched")
     return pending
 
 
 def _complete_pdfs(
-    pending: list[tuple[dict[str, Any], int, int | None]], content_key: str, api_key: str, deadline: float
+    pending: list[_PendingPdf], content_key: str, api_key: str, deadline: float
 ) -> int:
     """Replace one-page PDF previews with the full text, in place. Returns extra credits."""
     pdftotext = pdf_local.find_pdftotext()
@@ -1391,16 +1409,16 @@ def _complete_pdfs(
     completed = False
     try:
         futures = [
-            executor.submit(_full_pdf_text, str(item.get("url")), total, api_key, pdftotext, deadline)
-            for item, _, total in pending
+            executor.submit(_full_pdf_text, str(entry.item.get("url")), entry.total, api_key, pdftotext, deadline)
+            for entry in pending
         ]
         outcomes = [future.result() for future in futures]
         completed = True
     finally:
         # As in batch search: on Ctrl-C, do not block on downloads still in flight.
         executor.shutdown(wait=completed, cancel_futures=not completed)
-    for (item, included, total), outcome in zip(pending, outcomes):
-        _apply_pdf_outcome(item, content_key, included, total, outcome)
+    for entry, outcome in zip(pending, outcomes):
+        _apply_pdf_outcome(entry, content_key, outcome)
     return sum(outcome["credits"] for outcome in outcomes)
 
 
@@ -1578,6 +1596,12 @@ def _slugify(value: str, max_length: int = 48) -> str:
     return slug[:max_length].rstrip("_") or "payload"
 
 
+def _unique_suffix() -> str:
+    """Keeps auto-named files apart. Many processes can start in the same second, and every
+    query without ASCII letters or digits has the same slug, so the name needs more."""
+    return uuid.uuid4().hex[:8]
+
+
 def _default_output_path(args: argparse.Namespace) -> str:
     timestamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
     if args.command == "search":
@@ -1587,7 +1611,7 @@ def _default_output_path(args: argparse.Namespace) -> str:
     else:
         seed = args.urls[0]
     slug = _slugify(seed)
-    return str(get_default_output_dir() / f"{args.command}_{timestamp}_{slug}.json")
+    return str(get_default_output_dir() / f"{args.command}_{timestamp}_{slug}_{_unique_suffix()}.json")
 
 
 def _resolve_output_path(args: argparse.Namespace) -> str | None:
@@ -1606,16 +1630,16 @@ def _resolve_output_path(args: argparse.Namespace) -> str | None:
 def _batch_output_paths(queries: list[str]) -> list[str]:
     """One output path per query under the default output dir.
 
-    Shares the `{command}_{timestamp}_{slug}.json` scheme with single mode. One batch
-    shares a timestamp; a slug collision (two queries reducing to the same slug, or an
-    existing corpus file) appends an index so every query keeps its own file.
+    Shares the naming scheme of single mode, with one timestamp for the whole batch. The
+    random suffix separates queries and processes; the loop below only guards against the
+    remote chance of a repeat.
     """
     timestamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
     out_dir = get_default_output_dir()
     used: set[str] = set()
     paths: list[str] = []
     for query in queries:
-        base = f"search_{timestamp}_{_slugify(query)}"
+        base = f"search_{timestamp}_{_slugify(query)}_{_unique_suffix()}"
         candidate = f"{base}.json"
         suffix = 1
         while candidate in used or (out_dir / candidate).exists():
@@ -1761,8 +1785,11 @@ def _save_checkpoint(payload: dict[str, Any], output: str | None) -> None:
     """Save the paid response before slow PDF work, so a killed process does not lose it."""
     if not output:
         return
+    target = Path(output).expanduser()
+    if target.exists() and not target.is_file():
+        return  # a stream such as /dev/stdout must receive the payload only once
     try:
-        _write_payload_file(payload, Path(output).expanduser())
+        _write_payload_file(payload, target)
     except OSError as exc:
         print(f"Warning: could not save an early copy to {output}: {exc}", file=sys.stderr)
 

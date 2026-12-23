@@ -330,9 +330,30 @@ def test_paid_response_is_on_disk_before_pdf_work(monkeypatch, local_mode, tmp_p
     monkeypatch.setattr(cli, "_post_json", lambda *a: (200, reply))
     monkeypatch.setattr(pdf_local, "fetch_pdf", killed)
     assert cli.main([command, PDF_URL, "--output", str(output)]) == 0
-    assert seen[0]["results"][0]["pdf"]["complete"] is False and seen[0]["credits_used"]
+    early = seen[0]["results"][0]
+    assert early["pdf"]["complete"] is False and seen[0]["credits_used"]
+    assert early["raw_content" if command == "search" else "markdown"].startswith("[firecrawl-skill: this PDF is incomplete.")
     assert "incomplete" in output.read_text(encoding="utf-8")
     assert [path.name for path in tmp_path.iterdir()] == ["out.json"]
+
+
+def test_same_second_calls_get_their_own_files(monkeypatch, tmp_path):
+    """Queries without ASCII letters share one slug, and agents often start together."""
+    monkeypatch.setenv("FIRECRAWL_CLI_OUTPUT_DIR", str(tmp_path))
+    monkeypatch.setenv("FIRECRAWL_API_KEY", "key")
+    monkeypatch.setattr(cli, "_post_json", lambda *a: (200, search_response(html_result())))
+    queries = [f"查询{character}" for character in "甲乙丙丁戊"]
+    for query in queries:
+        assert cli.main(["search", query]) == 0
+    saved = [json.loads(path.read_text(encoding="utf-8"))["data"]["query"] for path in tmp_path.glob("*.json")]
+    assert sorted(saved) == sorted(queries)
+    assert not set(cli._batch_output_paths(queries)) & set(cli._batch_output_paths(queries))
+
+
+def test_gaps_below_the_threshold_stay_visible(monkeypatch, local_mode):
+    stub_local(monkeypatch, document(sparse=4))
+    item = run_search(monkeypatch, search_response(pdf_result()))["results"][0]
+    assert item["pdf"]["complete"] is True and item["pdf"]["pages_without_text"] == 4
 
 
 def test_batch_writes_each_query_as_it_finishes(monkeypatch, tmp_path):
@@ -582,9 +603,9 @@ def test_real_extraction_rejects_scans_and_damaged_files(pdf_file):
 
 
 @needs_pdftotext
-@pytest.mark.parametrize("blank,flagged", [(2, False), (6, True)])
-def test_dense_pages_do_not_hide_scanned_ones(pdf_file, blank, flagged):
-    result = pdf_local.pdf_to_text(pdf_file([LINE * 4] * 8 + [""] * blank), REAL_PDFTOTEXT, 10)
+@pytest.mark.parametrize("dense,blank,flagged", [(8, 1, False), (8, 2, False), (8, 6, True), (1, 2, True)])
+def test_dense_pages_do_not_hide_scanned_ones(pdf_file, dense, blank, flagged):
+    result = pdf_local.pdf_to_text(pdf_file([LINE * 4] * dense + [""] * blank), REAL_PDFTOTEXT, 10)
     assert result.sparse_pages == blank and result.has_scanned_sections is flagged
 
 
